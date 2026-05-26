@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "autoIngest": true,
   "includeExtensions": [
     "md",
@@ -39,18 +39,39 @@
     ".svn",
     ".hg",
     ".obsidian",
+    ".claude",
+    ".claudian",
+    ".smart-env",
     ".idea",
     ".vscode",
     "node_modules",
     ".cache",
-    "__pycache__"
+    "__pycache__",
+    "daily",
+    "weekly",
+    "work",
+    "wiki-Jason",
+    "images",
+    ".llm-wiki"
   ],
   "excludeGlobs": [
     "~$*",
     ".~lock.*#",
     "*.draft.*",
     "draft-*",
-    "*.private.*"
+    "*.private.*",
+    "index.md",
+    "log.md",
+    "CLAUDE.md",
+    "claude.md",
+    "README.md",
+    "SCHEMA.md",
+    "schema.md",
+    "purpose.md",
+    "模板-周报.md",
+    "skills-lock.json",
+    ".gitignore",
+    ".DS_Store"
   ],
   "maxFileSizeMb": 100
 }

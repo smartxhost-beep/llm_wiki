@@ -80,9 +80,22 @@ function pathMatchesExcludedDir(path: string, excludedDir: string): boolean {
   return normalized.split("/").some((part) => part === dir)
 }
 
+// ── Ingestion whitelist ──────────────────────────────────────────
+// ONLY files under Clippings/ are allowed for ingestion. This is the
+// single source of truth — the vault CLAUDE.md and wiki-Jason/purpose.md
+// carry the same rule for the Claude Code side, and this is the
+// enforcement for the LLM Wiki source-watch side.
+const INGESTION_ALLOWED_DIR = /(^|\/)clippings\//i
+
 export function isPathAllowedBySourceWatch(path: string, config: SourceWatchConfig): boolean {
-  const cfg = normalizeSourceWatchConfig(config)
   const normalized = normalizePath(path)
+
+  // ── Whitelist: only allow files under Clippings/ ─────────────────
+  // Skip the whitelist for LLM Wiki internal paths (raw/sources/ is the
+  // project's own staging directory, not a vault directory).
+  if (!normalized.includes("raw/sources/") && !INGESTION_ALLOWED_DIR.test(normalized)) return false
+
+  const cfg = normalizeSourceWatchConfig(config)
   const parts = normalized.split("/").filter(Boolean)
   if (cfg.excludeDirs.some((dir) => pathMatchesExcludedDir(normalized, dir))) return false
   if (cfg.excludeGlobs.some((pattern) => matchesGlob(normalized, pattern))) return false

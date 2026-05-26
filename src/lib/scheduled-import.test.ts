@@ -56,8 +56,8 @@ describe("scheduled import path handling", () => {
     expect(resolveImportPath("C:/Users/me/wiki", "raw/sources")).toBe(
       "C:/Users/me/wiki/raw/sources",
     )
-    expect(resolveImportPath("/Users/me/wiki", "/Users/me/inbox")).toBe(
-      "/Users/me/inbox",
+    expect(resolveImportPath("/Users/me/wiki", "/Users/me/vault/Clippings")).toBe(
+      "/Users/me/vault/Clippings",
     )
     expect(resolveImportPath("C:/Users/me/wiki", "//server/share/input")).toBe(
       "//server/share/input",
@@ -67,10 +67,10 @@ describe("scheduled import path handling", () => {
   it("preserves nested relative paths for external directories", () => {
     const dest = scheduledImportDestinationForFile(
       projectPath,
-      "/Users/me/inbox",
+      "/Users/me/vault/Clippings",
       {
         name: "report.pdf",
-        path: "/Users/me/inbox/a/report.pdf",
+        path: "/Users/me/vault/Clippings/a/report.pdf",
       },
     )
 
@@ -95,10 +95,10 @@ describe("scheduled import path handling", () => {
   it("sanitizes Windows-unsafe destination path segments with a stable suffix", () => {
     const dest = scheduledImportDestinationForFile(
       projectPath,
-      "/Users/me/inbox",
+      "/Users/me/vault/Clippings",
       {
         name: "ignored.md",
-        path: "/Users/me/inbox/CON/Article: Why?.md",
+        path: "/Users/me/vault/Clippings/CON/Article: Why?.md",
       },
     )
 
@@ -152,18 +152,18 @@ describe("scanAndImport failure handling", () => {
     mocks.isIngestableSourcePath.mockReturnValue(true)
     mocks.loadScheduledImportConfig.mockResolvedValue({
       enabled: true,
-      path: "/Users/me/inbox",
+      path: "/Users/me/vault/Clippings",
       interval: 60,
       lastScan: null,
     })
     mocks.saveScheduledImportConfig.mockResolvedValue(undefined)
     mocks.writeFileAtomic.mockResolvedValue(undefined)
     mocks.listDirectory.mockImplementation(async (path: string) => {
-      if (path === "/Users/me/inbox") {
+      if (path === "/Users/me/vault/Clippings") {
         return [
           {
             name: "paper.pdf",
-            path: "/Users/me/inbox/paper.pdf",
+            path: "/Users/me/vault/Clippings/paper.pdf",
             is_dir: false,
           },
         ]
@@ -175,7 +175,7 @@ describe("scanAndImport failure handling", () => {
   it("does not mark changed files imported when enqueue fails", async () => {
     mocks.enqueueSourceIngest.mockRejectedValue(new Error("queue stopped"))
 
-    await scanAndImport(project, "/Users/me/inbox")
+    await scanAndImport(project, "/Users/me/vault/Clippings")
 
     expect(mocks.copyFile).toHaveBeenCalled()
     expect(mocks.enqueueSourceIngest).toHaveBeenCalled()
@@ -184,15 +184,15 @@ describe("scanAndImport failure handling", () => {
 
   it("continues scanning when one file is locked or unreadable", async () => {
     mocks.listDirectory.mockResolvedValueOnce([
-      { name: "locked.pdf", path: "/Users/me/inbox/locked.pdf", is_dir: false },
-      { name: "ok.pdf", path: "/Users/me/inbox/ok.pdf", is_dir: false },
+      { name: "locked.pdf", path: "/Users/me/vault/Clippings/locked.pdf", is_dir: false },
+      { name: "ok.pdf", path: "/Users/me/vault/Clippings/ok.pdf", is_dir: false },
     ])
     mocks.getFileMd5
       .mockRejectedValueOnce(new Error("sharing violation"))
       .mockResolvedValueOnce("ok-md5")
     mocks.enqueueSourceIngest.mockResolvedValue(["task-1"])
 
-    await scanAndImport(project, "/Users/me/inbox")
+    await scanAndImport(project, "/Users/me/vault/Clippings")
 
     expect(mocks.copyFile).toHaveBeenCalledTimes(1)
     expect(mocks.enqueueSourceIngest).toHaveBeenCalledWith(
@@ -206,7 +206,7 @@ describe("scanAndImport failure handling", () => {
   it("skips large files before hashing or copying", async () => {
     mocks.getFileSize.mockResolvedValue(101 * 1024 * 1024)
 
-    await scanAndImport(project, "/Users/me/inbox")
+    await scanAndImport(project, "/Users/me/vault/Clippings")
 
     expect(mocks.getFileMd5).not.toHaveBeenCalled()
     expect(mocks.copyFile).not.toHaveBeenCalled()

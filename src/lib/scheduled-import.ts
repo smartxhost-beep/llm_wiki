@@ -1,5 +1,6 @@
 import {
   copyFile,
+  deleteFile,
   fileExists,
   getFileMd5,
   getFileSize,
@@ -20,6 +21,7 @@ import {
   enqueueSourceIngest,
   isIngestableSourcePath,
 } from "@/lib/source-lifecycle"
+import { getQueue } from "@/lib/ingest-queue"
 
 interface ImportDb {
   files: Record<string, string>
@@ -173,12 +175,73 @@ export function isScheduledImportInternalPath(path: string): boolean {
   return parts.includes(LEGACY_DB_DIR) || parts.includes(".llm-wiki")
 }
 
+// ── Ingestion whitelist ──────────────────────────────────────────
+// ONLY files under Clippings/ are allowed for ingestion. Everything
+// else is rejected. This is the single source of truth — the vault
+// CLAUDE.md and wiki-Jason/purpose.md carry the same rule for the
+// Claude Code side, and this is the enforcement for the LLM Wiki
+// file-watching side.
+//
+// The Clippings directory may be capitalised differently across
+// filesystems; match case-insensitively.
+const INGESTION_ALLOWED_DIR = /(^|\/)clippings\//i
+
+// Obsidian vault file patterns that should never be imported as
+// source content. These are additional safety nets on top of the
+// whitelist — any file that somehow passes the Clippings/ check
+// but matches one of these patterns is still rejected.
+const OBSIDIAN_EXCLUDE_PATTERNS: RegExp[] = [
+  // Obsidian system files
+  /(^|\/)\.obsidian\//,
+  /(^|\/)\.claude\//,
+  /(^|\/)\.claudian\//,
+  /(^|\/)\.smart-env\//,
+  /(^|\/)\.git\//,
+  // Project metadata at vault root (case-insensitive)
+  /(^|\/)CLAUDE\.md$/i,
+  /(^|\/)claude\.md$/i,
+  /(^|\/)SCHEMA\.md$/i,
+  /(^|\/)README\.md$/i,
+  /(^|\/)skills-lock\.json$/,
+  /^\.gitignore$/,
+  /^\.DS_Store$/,
+  // All index.md and log.md files (auto-generated)
+  /(^|\/)index\.md$/,
+  /(^|\/)log\.md$/,
+  // Daily notes (YYYY-MM-DD.md or YYYY-MM-DD-title.md)
+  /\/\d{4}-\d{2}-\d{2}[- ].*\.md$/,
+  /^\d{4}-\d{2}-\d{2}\.md$/,
+  // Daily / weekly / archive / copilot / work directories
+  /(^|\/)daily\//,
+  /(^|\/)weekly\//,
+  /(^|\/)work\//,
+  /(^|\/)archive\//,
+  /(^|\/)copilot\//,
+  // All files with "模板" or "模版" in filename
+  /(^|\/)[^\/]*模[板版][^\/]*\.md$/i,
+  // Obsidian template files (Claude Commands / built-in templates)
+  /Clip (Web|YouTube) .*\.md$/,
+  /^(Emojify|Simplify|Summarize)\.md$/,
+  /^(Explain|Fix|Generate|Make|Remove|Rewrite|Translate) .*\.md$/,
+  // LLM Wiki project files (anywhere in vault)
+  /(^|\/)(purpose|schema)\.md$/,
+  // LLM Wiki project directories (exclude entire project tree from source scan).
+  // Matches any wiki-* directory that contains .llm-wiki/project.json.
+  // When adding a new LLM Wiki project to this vault, name it wiki-<something>
+  // and it will be automatically excluded. Non-matching project names must be
+  // added manually here.
+  /(^|\/)wiki-[\w-]+\//,
+  // Image directories
+  /(^|\/)images\//,
+]
+
 export function shouldSkipScheduledImportFile(
   projectPath: string,
   filePath: string,
 ): boolean {
   const path = normalizePath(filePath)
   const project = normalizePath(projectPath)
+  const name = path.split("/").pop() ?? ""
 
   if (isScheduledImportInternalPath(path)) {
     return true
@@ -192,7 +255,26 @@ export function shouldSkipScheduledImportFile(
     return true
   }
 
-  const name = path.split("/").pop() ?? ""
+  // Compute relative path for whitelist & exclusion checks
+  const relativePath = path.startsWith(`${project}/`)
+    ? path.slice(project.length + 1)
+    : name
+
+  // ── Whitelist: only allow files under Clippings/ ─────────────────
+  // This is the primary gate. Check both the full path and the relative
+  // path so it works regardless of whether the project path prefix was
+  // stripped.  Case-insensitive to handle filesystem differences.
+  if (!INGESTION_ALLOWED_DIR.test(path) && !INGESTION_ALLOWED_DIR.test(relativePath)) {
+    return true
+  }
+
+  // Check Obsidian exclusion patterns (additional safety net)
+  for (const pattern of OBSIDIAN_EXCLUDE_PATTERNS) {
+    if (pattern.test(relativePath) || pattern.test(name)) {
+      return true
+    }
+  }
+
   return name.startsWith(".")
 }
 
@@ -296,6 +378,108 @@ function isCurrentRun(projectId: string, runId?: number): boolean {
   return isCurrentProject(projectId) && (runId === undefined || runId === activeRunId)
 }
 
+/**
+ * Clean up orphaned files in the scheduled-import destination directory:
+ * files that are not tracked by the import DB and not in the ingest queue.
+ * These are leftovers from prior scans before exclusion rules existed.
+ */
+async function cleanupScheduledImportDir(
+  projectPath: string,
+  importRoot: string,
+  db: ImportDb,
+): Promise<void> {
+  const scheduledDir = projectSubpath(projectPath, `raw/sources/${SCHEDULED_IMPORT_DIR}`)
+  let tree: FileNode[]
+  try {
+    tree = await listDirectory(scheduledDir)
+  } catch {
+    // Directory doesn't exist yet — nothing to clean
+    return
+  }
+
+  const queuePaths = new Set<string>()
+  try {
+    for (const task of getQueue()) {
+      if (task.status === "pending" || task.status === "processing") {
+        const normalized = normalizePath(task.sourcePath)
+        queuePaths.add(normalized)
+      }
+    }
+  } catch {
+    // Non-critical
+  }
+
+  const inQueuePaths = (fp: string): boolean => {
+    const rel = normalizePath(fp)
+    return queuePaths.has(rel) || queuePaths.has(`raw/sources/${rel}`)
+  }
+
+  for (const file of collectFiles(tree)) {
+    const filePath = normalizePath(file.path)
+    const fileRel = filePath.startsWith(`${scheduledDir}/`)
+      ? filePath.slice(scheduledDir.length + 1)
+      : file.name
+
+    // Compute what the original vault source path would be
+    const sourcePath = `${importRoot.replace(/\/+$/, "")}/${fileRel}`.replace(/\/+/g, "/")
+
+    // Skip deletion if it's in the import DB (tracked as valid) or not excluded
+    const sourceKey = normalizePath(sourcePath)
+    if (db.files[sourceKey]) {
+      continue
+    }
+
+    // Skip deletion if it's in the ingest queue
+    if (inQueuePaths(fileRel) || inQueuePaths(`raw/sources/${SCHEDULED_IMPORT_DIR}/${fileRel}`)) {
+      continue
+    }
+
+    // Skip deletion if the source file still exists and would pass exclusions
+    try {
+      if (await fileExists(sourcePath)) {
+        if (!shouldSkipScheduledImportFile(projectPath, sourcePath)) {
+          continue
+        }
+      }
+    } catch {
+      // source might not exist
+    }
+
+    // Orphaned — delete
+    try {
+      await deleteFile(filePath)
+      console.log(`[scheduled-import] cleaned up orphan: ${fileRel}`)
+    } catch (err) {
+      console.warn(`[scheduled-import] failed to delete orphan ${fileRel}:`, err)
+    }
+  }
+
+  // Clean up empty directories
+  await removeEmptyDirs(scheduledDir)
+}
+
+async function removeEmptyDirs(dir: string): Promise<void> {
+  try {
+    const entries = await listDirectory(dir)
+    for (const entry of entries) {
+      if (entry.is_dir && entry.children) {
+        const childPath = `${dir}/${entry.name}`
+        await removeEmptyDirs(childPath)
+        try {
+          const remaining = await listDirectory(childPath)
+          if (remaining.length === 0) {
+            await deleteFile(childPath)
+          }
+        } catch {
+          // skip
+        }
+      }
+    }
+  } catch {
+    // skip
+  }
+}
+
 export async function scanAndImport(
   project: WikiProject,
   importPath: string,
@@ -382,6 +566,9 @@ export async function scanAndImport(
     }
 
     await saveImportDb(projectPath, importRoot, nextDb)
+
+    // Clean up orphaned files in scheduled-import/ (excluded, deleted source, etc.)
+    await cleanupScheduledImportDir(projectPath, importRoot, nextDb)
 
     const currentConfig = await loadScheduledImportConfig(projectPath)
     if (currentConfig) {

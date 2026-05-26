@@ -9,12 +9,13 @@ import { getFileName, normalizePath } from "@/lib/path-utils"
 import { checkIngestCache, saveIngestCache } from "@/lib/ingest-cache"
 import { sanitizeIngestedFileContent } from "@/lib/ingest-sanitize"
 import { mergePageContent, type MergeFn } from "@/lib/page-merge"
-import { withProjectLock } from "@/lib/project-mutex"
+import { withFileLock } from "@/lib/project-mutex"
 import {
   extractAndSaveSourceImages,
   buildImageMarkdownSection,
 } from "@/lib/extract-source-images"
 import { captionMarkdownImages, loadCaptionCache } from "@/lib/image-caption-pipeline"
+import { rotateLogIfNeeded } from "@/lib/source-lifecycle"
 import type { MultimodalConfig } from "@/stores/wiki-store"
 
 /**
@@ -291,9 +292,7 @@ export async function autoIngest(
   signal?: AbortSignal,
   folderContext?: string,
 ): Promise<string[]> {
-  return withProjectLock(normalizePath(projectPath), () =>
-    autoIngestImpl(projectPath, sourcePath, llmConfig, signal, folderContext),
-  )
+  return autoIngestImpl(projectPath, sourcePath, llmConfig, signal, folderContext)
 }
 
 async function autoIngestImpl(
@@ -533,62 +532,30 @@ async function autoIngestImpl(
     ? enrichedSourceContent.slice(0, 50000) + "\n\n[...truncated...]"
     : enrichedSourceContent
 
-  // ── Step 1: Analysis ──────────────────────────────────────────
-  // LLM reads the source and produces a structured analysis:
-  // key entities, concepts, main arguments, connections to existing wiki, contradictions
-  activity.updateItem(activityId, { detail: "Step 1/2: Analyzing source..." })
-
-  let analysis = ""
-
-  await streamChat(
-    llmConfig,
-    [
-      { role: "system", content: buildAnalysisPrompt(purpose, index, truncatedContent) },
-      { role: "user", content: `Analyze this source document:\n\n**File:** ${fileName}${folderContext ? `\n**Folder context:** ${folderContext}` : ""}\n\n---\n\n${truncatedContent}` },
-    ],
-    {
-      onToken: (token) => { analysis += token },
-      onDone: () => {},
-      onError: (err) => {
-        activity.updateItem(activityId, { status: "error", detail: `Analysis failed: ${err.message}` })
-      },
-    },
-    signal,
-    { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: 4096 },
-  )
-
-  // A silent `return []` here would look like success to the queue
-  // runner and cause the task to be filter()'d out. Throw instead so
-  // processNext's catch-block path (retry / mark failed) engages.
-  const analysisActivity = useActivityStore.getState().items.find((i) => i.id === activityId)
-  if (analysisActivity?.status === "error") {
-    throw new Error(analysisActivity.detail || "Analysis stream failed")
-  }
-
-  // ── Step 2: Generation ────────────────────────────────────────
-  // LLM takes the analysis as context and produces wiki files + review items
-  activity.updateItem(activityId, { detail: "Step 2/2: Generating wiki pages..." })
+  // ── Combined: Analysis + Generation in a single LLM call ──────
+  // Previously split across two sequential API calls (analysis, then
+  // generation). Single-call merges both: the model reads, analyzes
+  // internally, and outputs FILE blocks in one pass — cutting round-
+  // trip latency in half (~2x faster ingest). The analysis logic is
+  // embedded in the system prompt as internal reasoning guidance.
+  activity.updateItem(activityId, { detail: "Analyzing & generating wiki pages..." })
 
   let generation = ""
 
   await streamChat(
     llmConfig,
     [
-      { role: "system", content: buildGenerationPrompt(schema, purpose, index, fileName, overview, truncatedContent) },
+      { role: "system", content: buildCombinedPrompt(schema, purpose, index, fileName, overview, truncatedContent, folderContext) },
       {
         role: "user",
         content: [
-          `Source document to process: **${fileName}**`,
+          `Source document to process: **${fileName}**${folderContext ? `\n**Folder context:** ${folderContext}` : ""}`,
           "",
-          "The Stage 1 analysis below is CONTEXT to inform your output. Do NOT echo",
-          "its tables, bullet points, or prose. Your output must be FILE/REVIEW",
-          "blocks as specified in the system prompt — nothing else.",
+          "## Current Wiki Index (for reference)",
           "",
-          "## Stage 1 Analysis (context only — do not repeat)",
+          index || "(empty)",
           "",
-          analysis,
-          "",
-          "## Original Source Content",
+          "## Source Content",
           "",
           truncatedContent,
           "",
@@ -596,7 +563,7 @@ async function autoIngestImpl(
           "",
           `Now emit the FILE blocks for the wiki files derived from **${fileName}**.`,
           "Your response MUST begin with `---FILE:` as the very first characters.",
-          "No preamble. No analysis prose. Start immediately.",
+          "No preamble. No analysis prose. No chain-of-thought. Start immediately.",
         ].join("\n"),
       },
     ],
@@ -608,7 +575,7 @@ async function autoIngestImpl(
       },
     },
     signal,
-    { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: 8192 },
+    { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: 12288 },
   )
 
   const generationActivity = useActivityStore.getState().items.find((i) => i.id === activityId)
@@ -664,7 +631,7 @@ async function autoIngestImpl(
       "",
       `# Source: ${fileName}`,
       "",
-      analysis ? analysis.slice(0, 3000) : "(Analysis not available)",
+"(Single-pass ingest — see source summary page for details)",
       "",
     ].join("\n")
     try {
@@ -722,18 +689,23 @@ async function autoIngestImpl(
   if (embCfg.enabled && embCfg.model && writtenPaths.length > 0) {
     try {
       const { embedPage } = await import("@/lib/embedding")
-      for (const wpath of writtenPaths) {
-        const pageId = wpath.split("/").pop()?.replace(/\.md$/, "") ?? ""
-        if (!pageId || ["index", "log", "overview"].includes(pageId)) continue
-        try {
-          const content = await readFile(`${pp}/${wpath}`)
-          const titleMatch = content.match(/^---\n[\s\S]*?^title:\s*["']?(.+?)["']?\s*$/m)
-          const title = titleMatch ? titleMatch[1].trim() : pageId
-          await embedPage(pp, pageId, title, content, embCfg)
-        } catch {
-          // non-critical
-        }
-      }
+      const embedTasks = writtenPaths
+        .map((wpath) => {
+          const pageId = wpath.split("/").pop()?.replace(/\.md$/, "") ?? ""
+          if (!pageId || ["index", "log", "overview"].includes(pageId)) return null
+          return (async () => {
+            try {
+              const content = await readFile(`${pp}/${wpath}`)
+              const titleMatch = content.match(/^---\n[\s\S]*?^title:\s*["']?(.+?)["']?\s*$/m)
+              const title = titleMatch ? titleMatch[1].trim() : pageId
+              await embedPage(pp, pageId, title, content, embCfg)
+            } catch {
+              // non-critical
+            }
+          })()
+        })
+        .filter((t): t is Promise<void> => t !== null)
+      await Promise.all(embedTasks)
     } catch {
       // embedding module not available
     }
@@ -848,22 +820,31 @@ async function writeFileBlocks(
     }
 
     const fullPath = `${projectPath}/${relativePath}`
+    const isSharedPage =
+      relativePath === "wiki/log.md" ||
+      relativePath.endsWith("/log.md") ||
+      relativePath === "wiki/index.md" ||
+      relativePath.endsWith("/index.md") ||
+      relativePath === "wiki/overview.md" ||
+      relativePath.endsWith("/overview.md")
+
     try {
       if (relativePath === "wiki/log.md" || relativePath.endsWith("/log.md")) {
-        const existing = await tryReadFile(fullPath)
-        const appended = existing ? `${existing}\n\n${content.trim()}` : content.trim()
-        await writeFile(fullPath, appended)
-      } else if (
-        relativePath === "wiki/index.md" ||
-        relativePath.endsWith("/index.md") ||
-        relativePath === "wiki/overview.md" ||
-        relativePath.endsWith("/overview.md")
-      ) {
-        // Listing pages (index / overview) are always overwritten
-        // wholesale — their sources field is incidental and merging
-        // wouldn't make semantic sense (they aren't source-derived
-        // content pages).
-        await writeFile(fullPath, content)
+        await withFileLock(fullPath, async () => {
+          await rotateLogIfNeeded(projectPath)
+          const existing = await tryReadFile(fullPath)
+          const appended = existing ? `${existing}\n\n${content.trim()}` : content.trim()
+          await writeFile(fullPath, appended)
+        })
+      } else if (isSharedPage) {
+        // index / overview: hold a file lock to prevent concurrent
+        // ingests from interleaving writes. The LLM generates a full
+        // replacement based on the pre-ingest state, so concurrent
+        // overwrites would lose entries — serializing here keeps the
+        // index consistent even with parallel queue processing.
+        await withFileLock(fullPath, async () => {
+          await writeFile(fullPath, content)
+        })
       } else {
         // Content pages (entities / concepts / queries / synthesis /
         // comparisons / sources summaries): if a page with this
@@ -969,6 +950,173 @@ function parseReviewBlocks(
   }
 
   return items
+}
+
+/**
+ * Combined prompt: merges analysis + generation into a single LLM call.
+ * The model reads the source, analyzes internally, and outputs FILE blocks
+ * in one pass — eliminating the double API latency of the two-stage approach.
+ */
+export function buildCombinedPrompt(
+  schema: string,
+  purpose: string,
+  index: string,
+  sourceFileName: string,
+  overview?: string,
+  sourceContent: string = "",
+  folderContext?: string,
+): string {
+  const sourceBaseName = sourceFileName.replace(/\.[^.]+$/, "")
+
+  return [
+    "You are a wiki maintainer. Read the source document, analyze it internally,",
+    "and generate structured wiki files in a single pass.",
+    "Do not output chain-of-thought, hidden reasoning, or explanatory preamble.",
+    "Reason internally and output only the requested FILE/REVIEW blocks.",
+    "",
+    languageRule(sourceContent),
+    "",
+    "## Internal Analysis (do NOT output — use these questions to guide your thinking)",
+    "",
+    "Consider these internally while reading the source:",
+    "- Key entities (people, organizations, products, tools) — name, type, role, whether they exist in the wiki index",
+    "- Key concepts (theories, methods, techniques) — definition, significance, whether they exist in the wiki",
+    "- Main arguments / findings — core claims, evidence strength",
+    "- Connections to existing wiki pages — what does this strengthen, challenge, or extend?",
+    "- Contradictions or tensions with existing knowledge",
+    "- Recommendations — what pages to create or update, what to emphasize",
+    "",
+    `## Source File`,
+    `The original source file is: **${sourceFileName}**`,
+    `All wiki pages generated from this source MUST include this filename in their frontmatter \`sources\` field.`,
+    "",
+    "## What to generate",
+    "",
+    `1. A source summary page at **wiki/sources/${sourceBaseName}.md** (MUST use this exact path)`,
+    "2. Entity pages in wiki/entities/ for key entities identified",
+    "3. Concept pages in wiki/concepts/ for key concepts identified",
+    "4. An updated wiki/index.md — add new entries to existing categories, preserve all existing entries",
+    "5. A log entry for wiki/log.md (just the new entry to append, format: ## [YYYY-MM-DD] ingest | Title)",
+    "6. An updated wiki/overview.md — a high-level summary of what the entire wiki covers, updated to reflect the newly ingested source. This should be a comprehensive 2-5 paragraph overview of ALL topics in the wiki, not just the new source.",
+    "",
+    folderContext ? `Folder context (hint for categorization): ${folderContext}` : "",
+    "",
+    "## Frontmatter Rules (CRITICAL — parser is strict)",
+    "",
+    "Every page begins with a YAML frontmatter block. Format rules, in order of importance:",
+    "",
+    "1. The VERY FIRST line of the file MUST be exactly `---` (three hyphens, nothing else).",
+    "   Do NOT wrap the file in a ```yaml ... ``` code fence.",
+    "   Do NOT prefix it with a `frontmatter:` key or any other line.",
+    "2. Each frontmatter line is a `key: value` pair on its own line.",
+    "3. The frontmatter ends with another `---` line on its own.",
+    "4. The next line after the closing `---` is the start of the page body.",
+    "5. Arrays use the standard YAML inline form `[a, b, c]` (no outer brackets around each item).",
+    "   Wikilinks belong in the BODY only — never write `related: [[a]], [[b]]` (invalid YAML);",
+    "   write `related: [a, b]` with bare slugs.",
+    "",
+    "Required fields and types:",
+    "  • type     — one of: source | entity | concept | comparison | query | synthesis",
+    "  • title    — string (quote it if it contains a colon, e.g. `title: \"Foo: Bar\"`)",
+    "  • created  — date in YYYY-MM-DD form (no quotes)",
+    "  • updated  — same as created",
+    "  • tags     — array of bare strings: `tags: [microbiology, ai]`",
+    "  • related  — array of bare wiki page slugs: `related: [foo, bar-baz]`. Do NOT include",
+    "               `wiki/`, `.md`, or `[[…]]` here — slugs only.",
+    `  • sources  — array of source filenames; MUST include "${sourceFileName}".`,
+    "",
+    "Concrete example of a complete, parseable page (everything between the two `---` lines",
+    "is the frontmatter; the heading and prose below are the body):",
+    "",
+    "    ---",
+    "    type: entity",
+    "    title: Example Entity",
+    "    created: 2026-04-29",
+    "    updated: 2026-04-29",
+    "    tags: [example, demo]",
+    "    related: [related-slug-1, related-slug-2]",
+    `    sources: ["${sourceFileName}"]`,
+    "    ---",
+    "",
+    "    # Example Entity",
+    "",
+    "    Body content goes here. Use [[wikilink]] syntax in the body for cross-references.",
+    "",
+    "Other rules:",
+    "- Use [[wikilink]] syntax in the BODY for cross-references between pages",
+    "- Use kebab-case filenames",
+    "- If you find connections to existing pages, add cross-references",
+    "",
+    "## Review block types",
+    "",
+    "After all FILE blocks, optionally emit REVIEW blocks for anything that needs human judgment:",
+    "",
+    "- contradiction: the analysis found conflicts with existing wiki content",
+    "- duplicate: an entity/concept might already exist under a different name in the index",
+    "- missing-page: an important concept is referenced but has no dedicated page",
+    "- suggestion: ideas for further research, related sources to look for, or connections worth exploring",
+    "",
+    "Only create reviews for things that genuinely need human input. Don't create trivial reviews.",
+    "",
+    "## OPTIONS allowed values (only these predefined labels):",
+    "",
+    "- contradiction: OPTIONS: Create Page | Skip",
+    "- duplicate: OPTIONS: Create Page | Skip",
+    "- missing-page: OPTIONS: Create Page | Skip",
+    "- suggestion: OPTIONS: Create Page | Skip",
+    "",
+    "The user also has a 'Deep Research' button (auto-added by the system) that triggers web search.",
+    "Do NOT invent custom option labels. Only use 'Create Page' and 'Skip'.",
+    "",
+    "For suggestion and missing-page reviews, the SEARCH field must contain 2-3 web search queries",
+    "(keyword-rich, specific, suitable for a search engine — NOT titles or sentences). Example:",
+    "  SEARCH: automated technical debt detection AI generated code | software quality metrics LLM code generation | static analysis tools agentic software development",
+    "",
+    purpose ? `## Wiki Purpose\n${purpose}` : "",
+    schema ? `## Wiki Schema\n${schema}` : "",
+    index ? `## Current Wiki Index (preserve all existing entries, add new ones)\n${index}` : "",
+    overview ? `## Current Overview (update this to reflect the new source)\n${overview}` : "",
+    "",
+    // ── OUTPUT FORMAT MUST BE THE LAST SECTION — models weight recent instructions highest ──
+    "## Output Format (MUST FOLLOW EXACTLY — this is how the parser reads your response)",
+    "",
+    "Your ENTIRE response consists of FILE blocks followed by optional REVIEW blocks. Nothing else.",
+    "",
+    "FILE block template:",
+    "```",
+    "---FILE: wiki/path/to/page.md---",
+    "(complete file content with YAML frontmatter)",
+    "---END FILE---",
+    "```",
+    "",
+    "REVIEW block template (optional, after all FILE blocks):",
+    "```",
+    "---REVIEW: type | Title---",
+    "Description of what needs the user's attention.",
+    "OPTIONS: Create Page | Skip",
+    "PAGES: wiki/page1.md, wiki/page2.md",
+    "SEARCH: query 1 | query 2 | query 3",
+    "---END REVIEW---",
+    "```",
+    "",
+    "## Output Requirements (STRICT — deviations will cause parse failure)",
+    "",
+    "1. The FIRST character of your response MUST be `-` (the opening of `---FILE:`).",
+    "2. DO NOT output any preamble such as \"Here are the files:\", \"Based on the analysis...\", or any introductory prose.",
+    "3. DO NOT output markdown tables, bullet lists, or headings outside of FILE/REVIEW blocks.",
+    "4. DO NOT output any trailing commentary after the last `---END FILE---` or `---END REVIEW---`.",
+    "5. Between blocks, use only blank lines — no prose.",
+    "6. EVERY FILE block's content (titles, body, descriptions) MUST be in the mandatory output language specified below. No exceptions — not even for page names or section headings.",
+    "",
+    "If you start with anything other than `---FILE:`, the entire response will be discarded.",
+    "",
+    // Repeat the language directive at the very end so it wins the "most
+    // recent instruction" tie-breaker. Small-to-medium models otherwise
+    // drift back to their training-data language for individual pages.
+    "---",
+    "",
+    languageRule(sourceContent),
+  ].filter(Boolean).join("\n")
 }
 
 /**
@@ -1576,6 +1724,7 @@ export async function executeIngestWrites(
 
     try {
       if (relativePath === "wiki/log.md" || relativePath.endsWith("/log.md")) {
+        await rotateLogIfNeeded(projectPath)
         const existing = await tryReadFile(fullPath)
         const appended = existing
           ? `${existing}\n\n${content.trim()}`

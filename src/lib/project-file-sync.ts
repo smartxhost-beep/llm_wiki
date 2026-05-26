@@ -191,6 +191,8 @@ async function enqueueRawSourceChanges(project: WikiProject, tasks: FileChangeTa
 function isIngestableRawSource(relativePath: string): boolean {
   const path = normalizePath(relativePath)
   if (!path.startsWith("raw/sources/")) return false
+  // Scheduled Import already enqueues its own files — skip redundant trigger
+  if (path.startsWith("raw/sources/scheduled-import/")) return false
   return isIngestableSourcePath(path)
 }
 

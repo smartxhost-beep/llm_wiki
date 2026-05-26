@@ -10,6 +10,7 @@ import {
 } from "@/commands/fs"
 import type { WikiProject, FileNode } from "@/types/wiki"
 import type { LlmConfig } from "@/stores/wiki-store"
+import { useWikiStore } from "@/stores/wiki-store"
 import { enqueueBatch } from "@/lib/ingest-queue"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { getFileName, getFileStem, normalizePath } from "@/lib/path-utils"
@@ -84,7 +85,9 @@ export function folderContextForSourcePath(sourcePath: string, sourcesRoot = "ra
     : path.includes(rawMarker)
       ? path.slice(path.indexOf(rawMarker) + rawMarker.length)
       : path
-  const parts = rel.split("/")
+  // Strip scheduled-import prefix — it's a temp buffer, not meaningful context
+  const cleaned = rel.replace(/^scheduled-import\//, "")
+  const parts = cleaned.split("/")
   parts.pop()
   return parts.join(" > ")
 }
@@ -379,12 +382,43 @@ async function getUniqueDestPath(dir: string, fileName: string): Promise<string>
   return `${dir}/${nameWithoutExt}-${date}-${Date.now()}${ext}`
 }
 
+const MAX_LOG_BYTES = 20 * 1024
+const MAX_LOG_ENTRIES = 20
+
+/**
+ * Rotate log.md if it exceeds MAX_LOG_BYTES, keeping only the most recent
+ * MAX_LOG_ENTRIES entries. No-op if under the limit.
+ */
+export async function rotateLogIfNeeded(projectPath: string): Promise<void> {
+  const logPath = `${normalizePath(projectPath)}/wiki/log.md`
+  let content: string
+  try {
+    content = await readFile(logPath)
+  } catch {
+    return // file doesn't exist yet
+  }
+  if (content.length < MAX_LOG_BYTES) return
+
+  const entries = content.split(/(?=## \[)/)
+  const header = entries[0]?.startsWith("#") ? entries[0] : "# Wiki Log\n"
+  const logEntries = entries.slice(entries[0] === header ? 1 : 0).filter(Boolean)
+  if (logEntries.length <= MAX_LOG_ENTRIES) return
+
+  const kept = logEntries.slice(-MAX_LOG_ENTRIES)
+  const rotated = `${header.trimEnd()}\n\n${kept.join("").trim()}\n`
+  await writeFile(logPath, rotated)
+  console.log(
+    `[log] rotated log.md: ${content.length} bytes → ${rotated.length} bytes (${logEntries.length - kept.length} entries trimmed)`,
+  )
+}
+
 async function appendSourceDeleteLog(
   projectPath: string,
   fileNames: string | string[],
   detail: { reason: string; deletedWikiCount: number; keptWikiCount: number },
 ): Promise<void> {
   try {
+    await rotateLogIfNeeded(projectPath)
     const names = Array.isArray(fileNames) ? fileNames : [fileNames]
     const logPath = `${projectPath}/wiki/log.md`
     const logContent = await readFile(logPath).catch(() => "# Wiki Log\n")
@@ -395,6 +429,107 @@ async function appendSourceDeleteLog(
     await writeFile(logPath, logContent.trimEnd() + logEntry)
   } catch (err) {
     console.warn("[source-lifecycle] failed to append delete log:", err)
+  }
+}
+
+/**
+ * After a successful ingestion from a scheduled-import source, write back
+ * the wiki-generated summary and related entities to the original Vault
+ * note's frontmatter. Only updates fields that are empty/missing in the
+ * original — never overwrites existing user content.
+ */
+export async function writeBackToVault(
+  projectPath: string,
+  sourcePath: string,
+  _writtenFiles: string[],
+): Promise<void> {
+  // Only process files that came via scheduled import
+  const normalizedSource = normalizePath(sourcePath)
+  const SCHEDULED_PREFIX = "raw/sources/scheduled-import/"
+  if (!normalizedSource.startsWith(SCHEDULED_PREFIX)) return
+
+  // Derive the Vault-relative path: "raw/sources/scheduled-import/AI/file.md" → "AI/file.md"
+  const vaultRelPath = normalizedSource.slice(SCHEDULED_PREFIX.length)
+
+  // Get the scheduled import config to determine the Vault root path
+  const sic = useWikiStore.getState().scheduledImportConfig
+  if (!sic?.path) return
+
+  const vaultRoot = normalizePath(sic.path)
+  const vaultFilePath = `${vaultRoot}/${vaultRelPath}`
+
+  // Check if the Vault file exists
+  let vaultContent: string
+  try {
+    vaultContent = await readFile(vaultFilePath)
+  } catch {
+    return // Vault file doesn't exist anymore (moved/deleted)
+  }
+
+  if (!/^---\n/.test(vaultContent)) return // no frontmatter — skip
+
+  // Find the generated source summary
+  const sourceFileName = vaultRelPath.split("/").pop() ?? ""
+  if (!sourceFileName) return
+
+  const pp = normalizePath(projectPath)
+  const sourceSummaryPath = `${pp}/wiki/sources/${sourceFileName}`
+  let summaryContent: string
+  try {
+    summaryContent = await readFile(sourceSummaryPath)
+  } catch {
+    return // source summary doesn't exist
+  }
+
+  // Check if the source summary has a sources field that references this file
+  const summarySources = parseFrontmatterArray(summaryContent, "sources")
+  if (!summarySources.some((s) => s.includes(sourceFileName) || sourceFileName.includes(s))) {
+    return // source summary doesn't belong to this file
+  }
+
+  // Extract summary from the generated source summary (## 摘要 section)
+  const summaryMatch = summaryContent.match(/##\s*摘要\s*\n\n?([^#\n][\s\S]*?)(?=\n##\s|$)/)
+  const generatedSummary = summaryMatch ? summaryMatch[1].trim().replace(/\n+/g, " ") : ""
+
+  // Extract related entities
+  const relatedEntities = parseFrontmatterArray(summaryContent, "related")
+
+  // Read existing frontmatter fields from Vault file
+  const existingSummaryMatch = vaultContent.match(/^summary:\s*["']?(.*?)["']?\s*$/m)
+  const existingSummary = existingSummaryMatch ? existingSummaryMatch[1].trim() : ""
+
+  let updated = vaultContent
+
+  // Update summary if missing or empty
+  if (!existingSummary && generatedSummary) {
+    const summaryLine = `summary: "${generatedSummary}"`
+    if (vaultContent.includes("\nsummary:")) {
+      updated = updated.replace(/^summary:.*$/m, summaryLine)
+    } else {
+      // Insert summary before the closing ---
+      updated = updated.replace(/\n---$/, `\n${summaryLine}\n---`)
+    }
+  }
+
+  // Add related entities as llm-wiki-related (won't conflict with existing tags/related)
+  if (relatedEntities.length > 0) {
+    const existingRelated = parseFrontmatterArray(updated, "llm-wiki-related")
+    const newRelated = relatedEntities.filter((e) => !existingRelated.includes(e))
+    if (newRelated.length > 0) {
+      updated = writeFrontmatterArray(updated, "llm-wiki-related", [
+        ...existingRelated,
+        ...newRelated,
+      ])
+    }
+  }
+
+  if (updated !== vaultContent) {
+    try {
+      await writeFile(vaultFilePath, updated)
+      console.log(`[source-lifecycle] wrote back summary to Vault: ${vaultRelPath}`)
+    } catch (err) {
+      console.warn(`[source-lifecycle] failed to write back to ${vaultRelPath}:`, err)
+    }
   }
 }
 

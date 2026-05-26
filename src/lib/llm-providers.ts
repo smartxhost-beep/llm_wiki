@@ -28,8 +28,7 @@ export interface ChatMessage {
    *
    * `ContentBlock[]` unlocks vision input. Each provider's
    * `buildBody` translates it into the native wire format; see
-   * `toOpenAiContent` / `toAnthropicContent` / `toGooglePart` /
-   * `extractOllamaImages` below.
+   * `toOpenAiContent` / `toAnthropicContent` / `toGooglePart` below.
    */
   content: string | ContentBlock[]
 }

@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "@/commands/fs"
+import { readFile, writeFile, deleteFile } from "@/commands/fs"
 import { autoIngest } from "./ingest"
 import { useWikiStore } from "@/stores/wiki-store"
 import { normalizePath, isAbsolutePath } from "@/lib/path-utils"
@@ -24,22 +24,18 @@ export interface IngestTask {
 // ── State ─────────────────────────────────────────────────────────────────
 
 let queue: IngestTask[] = []
-let processing = false
-/** UUID of the currently-active project. Used as a stale-context guard
- *  in processNext: if this changes mid-ingest (user switched projects),
- *  the orphaned runner bails instead of writing to the old project. */
+/** UUID of the currently-active project. Used as a stale-context guard. */
 let currentProjectId = ""
 /** Cached filesystem path of the currently-active project. Kept in lock-
  *  step with `currentProjectId` by pauseQueue / restoreQueue so sync
  *  callers (saveQueue, cancelTask, etc.) don't need a registry lookup. */
 let currentProjectPath = ""
-let currentAbortController: AbortController | null = null
-let lastWrittenFiles: string[] = []  // track files written by current ingest for cleanup
+// Per-task abort controllers and written-files tracking for concurrent processing.
+const taskAbortControllers = new Map<string, AbortController>()
+const taskWrittenFiles = new Map<string, string[]>()
 // Track whether any task has been processed since the last drain.
-// Prevents the sweep from running on every idle/no-op call.
 let processedSinceDrain = false
-// Abort controller for the review-sweep LLM call so switching projects
-// cancels a long-running judgment instead of burning tokens.
+// Abort controller for the review-sweep LLM call.
 let sweepAbortController: AbortController | null = null
 
 // ── Persistence ───────────────────────────────────────────────────────────
@@ -190,7 +186,7 @@ export async function enqueueIngest(
   const id = upsertQueuedIngestTask(projectId, sourcePath, folderContext)
   await saveQueue(currentProjectPath)
 
-  processNext(currentProjectId)
+  fillSlots(currentProjectId)
 
   return id
 }
@@ -216,7 +212,7 @@ export async function enqueueBatch(
 
   await saveQueue(currentProjectPath)
   console.log(`[Ingest Queue] Enqueued ${files.length} files`)
-  processNext(currentProjectId)
+  fillSlots(currentProjectId)
 
   return ids
 }
@@ -233,7 +229,7 @@ export async function retryTask(taskId: string): Promise<void> {
   task.status = "pending"
   task.error = null
   await saveQueue(currentProjectPath)
-  processNext(currentProjectId)
+  fillSlots(currentProjectId)
 }
 
 /**
@@ -246,27 +242,26 @@ export async function cancelTask(taskId: string): Promise<void> {
   if (task.projectId !== currentProjectId) return
 
   if (task.status === "processing") {
-    // Abort the in-progress LLM call
-    if (currentAbortController) {
-      currentAbortController.abort()
-      currentAbortController = null
+    const ac = taskAbortControllers.get(taskId)
+    if (ac) {
+      ac.abort()
+      taskAbortControllers.delete(taskId)
     }
 
-    // Clean up any files written by the interrupted ingest
-    if (lastWrittenFiles.length > 0) {
-      await cleanupWrittenFiles(currentProjectPath, lastWrittenFiles)
-      console.log(`[Ingest Queue] Cleaned up ${lastWrittenFiles.length} files from cancelled task`)
-      lastWrittenFiles = []
+    const files = taskWrittenFiles.get(taskId)
+    if (files && files.length > 0) {
+      await cleanupWrittenFiles(currentProjectPath, files)
+      console.log(`[Ingest Queue] Cleaned up ${files.length} files from cancelled task`)
     }
-
-    processing = false
+    taskWrittenFiles.delete(taskId)
+    activeCount = Math.max(0, activeCount - 1)
   }
 
   queue = queue.filter((t) => t.id !== taskId)
   await saveQueue(currentProjectPath)
   console.log(`[Ingest Queue] Cancelled: ${task.sourcePath}`)
 
-  processNext(currentProjectId)
+  fillSlots(currentProjectId)
 }
 
 /**
@@ -286,16 +281,17 @@ export async function clearCompletedTasks(): Promise<void> {
  * Returns the number of tasks removed from the queue.
  */
 export async function cancelAllTasks(): Promise<number> {
-  if (currentAbortController) {
-    currentAbortController.abort()
-    currentAbortController = null
+  // Abort all in-progress tasks
+  for (const [taskId, ac] of taskAbortControllers) {
+    ac.abort()
+    const files = taskWrittenFiles.get(taskId)
+    if (files && files.length > 0) {
+      await cleanupWrittenFiles(currentProjectPath, files)
+    }
   }
-  processing = false
-
-  if (lastWrittenFiles.length > 0) {
-    await cleanupWrittenFiles(currentProjectPath, lastWrittenFiles)
-    lastWrittenFiles = []
-  }
+  taskAbortControllers.clear()
+  taskWrittenFiles.clear()
+  activeCount = 0
 
   const before = queue.length
   queue = queue.filter((t) => t.status === "failed")
@@ -332,19 +328,19 @@ export function getQueueSummary(): { pending: number; processing: number; failed
  * disk before clearing memory.
  */
 export function clearQueueState(): void {
-  if (currentAbortController) {
-    currentAbortController.abort()
+  for (const ac of taskAbortControllers.values()) {
+    ac.abort()
   }
   if (sweepAbortController) {
     sweepAbortController.abort()
   }
+  taskAbortControllers.clear()
+  taskWrittenFiles.clear()
   queue = []
-  processing = false
+  activeCount = 0
   currentProjectId = ""
   currentProjectPath = ""
-  currentAbortController = null
   sweepAbortController = null
-  lastWrittenFiles = []
   processedSinceDrain = false
 }
 
@@ -365,31 +361,29 @@ export async function pauseQueue(): Promise<void> {
 
   const pausedProjectPath = currentProjectPath
 
-  if (currentAbortController) {
-    currentAbortController.abort()
-    currentAbortController = null
+  for (const ac of taskAbortControllers.values()) {
+    ac.abort()
   }
   if (sweepAbortController) {
     sweepAbortController.abort()
     sweepAbortController = null
   }
-  processing = false
+  taskAbortControllers.clear()
+  taskWrittenFiles.clear()
+  activeCount = 0
 
-  // Revert any in-flight processing task back to pending so when the
-  // user returns to this project, the task is re-tried from scratch.
+  // Revert any in-flight processing task back to pending.
   for (const task of queue) {
     if (task.status === "processing") {
       task.status = "pending"
     }
   }
 
-  // Flush the paused state to THIS project's disk before wiping memory.
   await saveQueue(pausedProjectPath)
 
   queue = []
   currentProjectId = ""
   currentProjectPath = ""
-  lastWrittenFiles = []
   processedSinceDrain = false
 }
 
@@ -409,9 +403,9 @@ export async function restoreQueue(
   // Defensive: reset in-memory state (should already be empty via
   // pauseQueue, but clearing again costs nothing).
   queue = []
-  processing = false
-  currentAbortController = null
-  lastWrittenFiles = []
+  activeCount = 0
+  taskAbortControllers.clear()
+  taskWrittenFiles.clear()
   currentProjectId = projectId
   currentProjectPath = pp
 
@@ -445,18 +439,30 @@ export async function restoreQueue(
 
   if (pending > 0 || restored > 0) {
     console.log(`[Ingest Queue] Restored: ${pending} pending, ${failed} failed, ${restored} resumed from interrupted`)
-    processNext(projectId)
+    fillSlots(projectId)
   }
 }
 
 // ── Processing ────────────────────────────────────────────────────────────
 
 const MAX_RETRIES = 3
+/** Max concurrent ingest tasks. >1 allows queue parallelism — each
+ *  task's LLM call can run while another is streaming. Shared wiki
+ *  files (index/overview/log) use per-file locks (see withFileLock)
+ *  to avoid write interleaving. */
+const MAX_CONCURRENT = 2
+/** Tracks how many tasks are currently in-flight. */
+let activeCount = 0
+
+/** Try to fill available concurrency slots from the pending queue. */
+function fillSlots(projectId: string): void {
+  for (let i = 0; i < MAX_CONCURRENT; i++) {
+    processNext(projectId)
+  }
+}
 
 async function onQueueDrained(projectId: string, projectPath: string): Promise<void> {
   if (!processedSinceDrain) return
-  // Stale-context guard — if we switched projects mid-drain, the sweep
-  // would burn tokens analyzing the wrong project.
   if (currentProjectId !== projectId) return
   processedSinceDrain = false
 
@@ -476,52 +482,57 @@ async function onQueueDrained(projectId: string, projectPath: string): Promise<v
 }
 
 async function processNext(projectId: string): Promise<void> {
-  if (processing) return
-  // Stale-context guard: processNext may be invoked by an orphaned
-  // recursion from a previous project. If we're no longer active, bail.
+  // Guard: don't exceed max concurrent slots.
+  if (activeCount >= MAX_CONCURRENT) return
   if (currentProjectId !== projectId) return
+
+  // Reserve a slot synchronously BEFORE any await point so another
+  // caller can't slip in and pick the same task.
+  activeCount++
 
   const next = queue.find((t) => t.projectId === projectId && t.status === "pending")
   if (!next) {
-    // Queue drained — trigger review cleanup (auto-resolve stale items)
-    const pathAtDrain = currentProjectPath
-    onQueueDrained(projectId, pathAtDrain).catch((err) =>
-      console.error("[Ingest Queue] sweep failed:", err)
-    )
+    activeCount--
+    if (activeCount === 0) {
+      const pathAtDrain = currentProjectPath
+      onQueueDrained(projectId, pathAtDrain).catch((err) =>
+        console.error("[Ingest Queue] sweep failed:", err)
+      )
+    }
     return
   }
 
-  // Look up the project's current filesystem path from the registry —
-  // it may have moved since the task was enqueued. If the project isn't
-  // in the registry (was deleted or never registered), mark as failed.
+  // Mark as processing BEFORE any async work so concurrent callers
+  // don't pick the same task.
+  next.status = "processing"
+
+  // Look up the project's current filesystem path from the registry.
   const registryPath = await getProjectPathById(projectId)
   const pp = registryPath ? normalizePath(registryPath) : ""
 
   // Check we're still active after the registry await.
-  if (currentProjectId !== projectId) return
+  if (currentProjectId !== projectId) { activeCount--; return }
 
   if (!pp) {
     next.status = "failed"
     next.error = "Project not found in registry (was it deleted?)"
+    activeCount--
     await saveQueue(currentProjectPath)
-    processNext(projectId)
+    fillSlots(projectId)
     return
   }
 
-  processing = true
-  next.status = "processing"
   await saveQueue(pp)
-  if (currentProjectId !== projectId) return
+  if (currentProjectId !== projectId) { activeCount--; next.status = "pending"; return }
 
   const llmConfig = useWikiStore.getState().llmConfig
 
-  // Check if LLM is configured
   if (!hasUsableLlm(llmConfig)) {
     next.status = "failed"
     next.error = "LLM not configured — set API key in Settings"
-    processing = false
+    activeCount--
     await saveQueue(pp)
-    processNext(projectId)
+    fillSlots(projectId)
     return
   }
 
@@ -529,54 +540,68 @@ async function processNext(projectId: string): Promise<void> {
     ? normalizePath(next.sourcePath)
     : `${pp}/${next.sourcePath}`
 
-  console.log(`[Ingest Queue] Processing: ${next.sourcePath} (${queue.filter((t) => t.projectId === projectId && t.status === "pending").length} remaining)`)
+  const pendingCount = queue.filter((t) => t.projectId === projectId && t.status === "pending").length
+  console.log(`[Ingest Queue] Processing: ${next.sourcePath} (${pendingCount} remaining, ${activeCount} active)`)
 
-  currentAbortController = new AbortController()
-  lastWrittenFiles = []
+  const abortController = new AbortController()
+  taskAbortControllers.set(next.id, abortController)
+  taskWrittenFiles.set(next.id, [])
 
-  try {
-    const writtenFiles = await autoIngest(pp, fullSourcePath, llmConfig, currentAbortController.signal, next.folderContext)
-    // Stale-context guard: project switched during the long LLM call.
-    // Bail without mutating queue or writing to disk — pauseQueue has
-    // already persisted the correct state to the old project's file,
-    // and the new project's queue must not be touched by this orphan.
-    if (currentProjectId !== projectId) return
-    lastWrittenFiles = writtenFiles
+  // Fire-and-forget with processNext chaining so the NEXT task can
+  // start while this one's LLM is still streaming.
+  ;(async () => {
+    try {
+      const writtenFiles = await autoIngest(pp, fullSourcePath, llmConfig, abortController.signal, next.folderContext)
+      if (currentProjectId !== projectId) return
+      taskWrittenFiles.set(next.id, writtenFiles)
 
-    // Safety net: autoIngest resolving with zero files means nothing
-    // was really ingested (e.g. abort during webview refresh where the
-    // historical `return []` error path masqueraded as success). Treat
-    // as failure so the task stays in the queue and retries.
-    if (writtenFiles.length === 0) {
-      throw new Error("Ingest produced no output files")
+      if (writtenFiles.length === 0) {
+        throw new Error("Ingest produced no output files")
+      }
+
+      // Success: remove from queue
+      queue = queue.filter((t) => t.id !== next.id)
+      processedSinceDrain = true
+      await saveQueue(pp)
+
+      const sourceRel = normalizePath(next.sourcePath)
+      if (sourceRel.includes("/raw/sources/scheduled-import/")) {
+        try {
+          const { writeBackToVault } = await import("@/lib/source-lifecycle")
+          await writeBackToVault(pp, next.sourcePath, writtenFiles)
+        } catch (err) {
+          console.warn(`[Ingest Queue] write-back failed for ${next.sourcePath}:`, err)
+        }
+
+        const fullPath = isAbsolutePath(sourceRel) ? sourceRel : `${pp}/${sourceRel}`
+        deleteFile(fullPath).catch((err) =>
+          console.warn(`[Ingest Queue] failed to clean up temp source: ${fullPath} — ${err}`),
+        )
+      }
+
+      console.log(`[Ingest Queue] Done: ${next.sourcePath}`)
+    } catch (err) {
+      if (currentProjectId !== projectId) return
+      const message = err instanceof Error ? err.message : String(err)
+      next.retryCount++
+      next.error = message
+
+      if (next.retryCount >= MAX_RETRIES) {
+        next.status = "failed"
+        console.log(`[Ingest Queue] Failed (${next.retryCount}x): ${next.sourcePath} — ${message}`)
+      } else {
+        next.status = "pending"
+        console.log(`[Ingest Queue] Error (retry ${next.retryCount}/${MAX_RETRIES}): ${next.sourcePath} — ${message}`)
+      }
+
+      await saveQueue(pp)
     }
 
-    // Success: remove from queue
-    currentAbortController = null
-    lastWrittenFiles = []
-    queue = queue.filter((t) => t.id !== next.id)
-    processedSinceDrain = true
-    await saveQueue(pp)
-
-    console.log(`[Ingest Queue] Done: ${next.sourcePath}`)
-  } catch (err) {
-    if (currentProjectId !== projectId) return
-    currentAbortController = null
-    const message = err instanceof Error ? err.message : String(err)
-    next.retryCount++
-    next.error = message
-
-    if (next.retryCount >= MAX_RETRIES) {
-      next.status = "failed"
-      console.log(`[Ingest Queue] Failed (${next.retryCount}x): ${next.sourcePath} — ${message}`)
-    } else {
-      next.status = "pending" // will retry
-      console.log(`[Ingest Queue] Error (retry ${next.retryCount}/${MAX_RETRIES}): ${next.sourcePath} — ${message}`)
-    }
-
-    await saveQueue(pp)
-  }
-
-  processing = false
-  processNext(projectId)
+    taskAbortControllers.delete(next.id)
+    taskWrittenFiles.delete(next.id)
+    activeCount--
+    // Kick the next task. processNext will fill available slots
+    // up to MAX_CONCURRENT via its own guard + self-chaining.
+    processNext(projectId)
+  })()
 }

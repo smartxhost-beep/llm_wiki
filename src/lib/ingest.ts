@@ -8,7 +8,7 @@ import { useReviewStore, type ReviewItem } from "@/stores/review-store"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import { checkIngestCache, saveIngestCache } from "@/lib/ingest-cache"
 import { sanitizeIngestedFileContent } from "@/lib/ingest-sanitize"
-import { mergePageContent, type MergeFn } from "@/lib/page-merge"
+import { precheckMerge, finalizeMerge } from "@/lib/page-merge"
 import { withFileLock } from "@/lib/project-mutex"
 import {
   extractAndSaveSourceImages,
@@ -768,37 +768,28 @@ async function writeFileBlocks(
   const { blocks, warnings: parseWarnings } = parseFileBlocks(text)
   const warnings = [...parseWarnings]
   const writtenPaths: string[] = []
-  // "Hard failures" = blocks we INTENDED to write but the FS rejected
-  // (disk full, permission, OS-level errors). Distinct from soft drops
-  // (language mismatch, parse warnings, path-traversal rejections):
-  // those represent intentional content-level decisions, while hard
-  // failures are unexpected losses. The autoIngest cache layer keys
-  // off this list — any hard failure means the cache entry must NOT
-  // be written, so the next re-ingest goes through the full pipeline
-  // instead of replaying the partial result forever.
   const hardFailures: string[] = []
-
   const targetLang = useWikiStore.getState().outputLanguage
 
-  for (const { path: relativePath, content: rawContent } of blocks) {
-    // Sanitize at the boundary — strip stray code-fence wrappers,
-    // `frontmatter:` prefixes, and repair invalid wikilink-list
-    // YAML lines so the file we write is canonical regardless of
-    // what shape the model emitted. See `ingest-sanitize.ts` for
-    // the recurring corruption shapes this fixes; without this
-    // step ~45% of generated entity pages went to disk with
-    // unparseable frontmatter and the read-time fallback had to
-    // paper over it forever.
-    const content = sanitizeIngestedFileContent(rawContent)
+  // ── Phase 1: Sanitize, validate, pre-process all blocks ──
+  type BlockInfo = {
+    relativePath: string
+    fullPath: string
+    sanitized: string
+    isShared: boolean
+    isLog: boolean
+    // Content-page fields:
+    existingContent: string | null
+    arrayMerged: string | null       // set via precheckMerge (null for shared pages)
+    needsLlmMerge: boolean
+  }
 
-    // Language guard: reject individual FILE blocks whose body contradicts
-    // the user-set target language. Skip:
-    // - log.md (structural, short)
-    // - /sources/ and /entities/ pages: these legitimately cite cross-
-    //   language proper nouns (a German philosophy source summary naturally
-    //   quotes Russian philosophers) which confuses naive script-based
-    //   detection. Keep the check for /concepts/ pages, which should be
-    //   authoritative content in the target language.
+  const infos: BlockInfo[] = []
+  const mergeCandidates: Array<{ relativePath: string; existingContent: string; incomingContent: string }> = []
+
+  for (const { path: relativePath, content: rawContent } of blocks) {
+    const sanitized = sanitizeIngestedFileContent(rawContent)
+
     const isLog =
       relativePath.endsWith("/log.md") || relativePath === "wiki/log.md"
     const isEntityOrSource =
@@ -811,7 +802,7 @@ async function writeFileBlocks(
       targetLang !== "auto" &&
       !isLog &&
       !isEntityOrSource &&
-      !contentMatchesTargetLanguage(content, targetLang)
+      !contentMatchesTargetLanguage(sanitized, targetLang)
     ) {
       const msg = `Dropped "${relativePath}" — body language doesn't match target ${targetLang}.`
       console.warn(`[ingest] ${msg}`)
@@ -820,67 +811,86 @@ async function writeFileBlocks(
     }
 
     const fullPath = `${projectPath}/${relativePath}`
-    const isSharedPage =
-      relativePath === "wiki/log.md" ||
-      relativePath.endsWith("/log.md") ||
+    const isShared =
+      isLog ||
       relativePath === "wiki/index.md" ||
       relativePath.endsWith("/index.md") ||
       relativePath === "wiki/overview.md" ||
       relativePath.endsWith("/overview.md")
 
+    if (isShared) {
+      infos.push({ relativePath, fullPath, sanitized, isShared: true, isLog,
+        existingContent: null, arrayMerged: null, needsLlmMerge: false })
+      continue
+    }
+
+    // Content page: pre-check merge needs
+    const existing = await tryReadFile(fullPath)
+    const { arrayMerged, needsLlmMerge } = precheckMerge(sanitized, existing || null)
+    if (needsLlmMerge) {
+      mergeCandidates.push({ relativePath, existingContent: existing!, incomingContent: arrayMerged })
+    }
+
+    infos.push({ relativePath, fullPath, sanitized, isShared: false, isLog: false,
+      existingContent: existing || null, arrayMerged, needsLlmMerge })
+  }
+
+  // ── Phase 2: Batch LLM merge ──
+  let batchResults: Map<string, string> = new Map()
+  if (mergeCandidates.length > 0) {
     try {
-      if (relativePath === "wiki/log.md" || relativePath.endsWith("/log.md")) {
-        await withFileLock(fullPath, async () => {
+      batchResults = await batchMergePages(llmConfig, mergeCandidates, sourceFileName, signal)
+    } catch (err) {
+      console.warn(`[ingest] batch merge failed:`, err instanceof Error ? err.message : err)
+    }
+  }
+
+  // ── Phase 3: Write all files (preserving original LLM output order) ──
+  for (const info of infos) {
+    try {
+      if (info.isLog) {
+        await withFileLock(info.fullPath, async () => {
           await rotateLogIfNeeded(projectPath)
-          const existing = await tryReadFile(fullPath)
-          const appended = existing ? `${existing}\n\n${content.trim()}` : content.trim()
-          await writeFile(fullPath, appended)
+          const existing = await tryReadFile(info.fullPath)
+          const appended = existing ? `${existing}\n\n${info.sanitized.trim()}` : info.sanitized.trim()
+          await writeFile(info.fullPath, appended)
         })
-      } else if (isSharedPage) {
-        // index / overview: hold a file lock to prevent concurrent
-        // ingests from interleaving writes. The LLM generates a full
-        // replacement based on the pre-ingest state, so concurrent
-        // overwrites would lose entries — serializing here keeps the
-        // index consistent even with parallel queue processing.
-        await withFileLock(fullPath, async () => {
-          await writeFile(fullPath, content)
+      } else if (info.isShared) {
+        await withFileLock(info.fullPath, async () => {
+          await writeFile(info.fullPath, info.sanitized)
         })
       } else {
-        // Content pages (entities / concepts / queries / synthesis /
-        // comparisons / sources summaries): if a page with this
-        // path already exists on disk, merge old + new instead of
-        // clobbering. The merge has three layers:
-        //   1. Frontmatter array fields (sources, tags, related)
-        //      are union-merged at the application layer.
-        //   2. If body content differs, an LLM call produces a
-        //      coherent merged body — preserves contributions from
-        //      every source document.
-        //   3. Locked frontmatter fields (type, title, created)
-        //      are forced back to the existing values; updated is
-        //      stamped today.
-        // LLM failure / sanity rejection falls back to "incoming
-        // body + array-field union" with a best-effort backup.
-        // See page-merge.ts.
-        const existing = await tryReadFile(fullPath)
-        const toWrite = await mergePageContent(
-          content,
-          existing || null,
-          buildPageMerger(llmConfig),
-          {
-            sourceFileName,
-            pagePath: relativePath,
-            signal,
-            backup: (oldContent) => backupExistingPage(projectPath, relativePath, oldContent),
-          },
-        )
-        await writeFile(fullPath, toWrite)
+        // Content page: use batch-merged result if available, else array-merged, else raw
+        let toWrite: string
+        if (info.needsLlmMerge) {
+          const llmMerged = batchResults.get(info.relativePath)
+          if (llmMerged && info.existingContent) {
+            try {
+              toWrite = finalizeMerge(llmMerged, info.existingContent, info.arrayMerged!, {
+                pagePath: info.relativePath,
+              })
+            } catch (validationErr) {
+              console.warn(`[ingest] merge validation for ${info.relativePath}:`,
+                validationErr instanceof Error ? validationErr.message : validationErr)
+              await backupExistingPage(projectPath, info.relativePath, info.existingContent)
+              toWrite = info.arrayMerged!
+            }
+          } else {
+            toWrite = info.arrayMerged!
+          }
+        } else if (info.arrayMerged) {
+          toWrite = info.arrayMerged
+        } else {
+          toWrite = info.sanitized
+        }
+        await writeFile(info.fullPath, toWrite)
       }
-      writtenPaths.push(relativePath)
+      writtenPaths.push(info.relativePath)
     } catch (err) {
-      const msg = `Failed to write "${relativePath}": ${err instanceof Error ? err.message : String(err)}`
+      const msg = `Failed to write "${info.relativePath}": ${err instanceof Error ? err.message : String(err)}`
       console.error(`[ingest] ${msg}`)
       warnings.push(msg)
-      hardFailures.push(relativePath)
+      hardFailures.push(info.relativePath)
     }
   }
 
@@ -953,9 +963,96 @@ function parseReviewBlocks(
 }
 
 /**
- * Combined prompt: merges analysis + generation into a single LLM call.
- * The model reads the source, analyzes internally, and outputs FILE blocks
- * in one pass — eliminating the double API latency of the two-stage approach.
+ * Extract a compact page-slug list from the wiki index.
+ * Drops descriptions and formatting — the model only needs to know
+ * what exists to avoid duplicates. For a 50-page wiki this saves
+ * ~2-3K tokens vs sending the full index with summaries.
+ */
+function buildCompactIndex(indexContent: string): string {
+  if (!indexContent) return ""
+  const lines = indexContent.split("\n")
+  const slugs: string[] = []
+  for (const line of lines) {
+    const match = line.match(/\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/)
+    if (match) {
+      const slug = match[1].trim()
+      if (slug && !slugs.includes(slug)) slugs.push(slug)
+    }
+  }
+  if (slugs.length === 0) return indexContent // fallback to raw
+  return `Existing pages (${slugs.length}): ${slugs.join(", ")}`
+}
+
+/**
+ * Build prompt for batch-merging multiple wiki pages in one LLM call.
+ * Each item is labeled with its relative path so the model can use
+ * path context when merging.
+ */
+function buildBatchMergePrompt(
+  items: Array<{ relativePath: string; existingContent: string; incomingContent: string }>,
+  sourceFileName: string,
+): string {
+  const parts = [
+    "Merge each wiki page below into one coherent version. Preserve all facts from both, eliminate redundancy, keep [[wikilinks]] and frontmatter intact.",
+    "Output each merged page as: ---FILE: wiki/path/page.md--- then content then ---END FILE---.",
+    "Use the exact path given in each section header. Start with ---FILE: as first characters. No preamble.",
+    "",
+  ]
+  for (const item of items) {
+    parts.push(`## Merge: ${item.relativePath}`)
+    parts.push("### Existing version:")
+    parts.push(item.existingContent)
+    parts.push("")
+    parts.push(`### New version (from ${sourceFileName}):`)
+    parts.push(item.incomingContent)
+    parts.push("")
+  }
+  return parts.join("\n")
+}
+
+/**
+ * Batch-merge multiple wiki pages in a single LLM call.
+ * Returns a Map keyed by relative page path.
+ */
+async function batchMergePages(
+  llmConfig: LlmConfig,
+  items: Array<{ relativePath: string; existingContent: string; incomingContent: string }>,
+  sourceFileName: string,
+  signal?: AbortSignal,
+): Promise<Map<string, string>> {
+  const prompt = buildBatchMergePrompt(items, sourceFileName)
+  let generation = ""
+
+  await streamChat(
+    llmConfig,
+    [
+      {
+        role: "system",
+        content: "You are a wiki maintainer merging page versions. Output only FILE blocks. No preamble.",
+      },
+      { role: "user", content: prompt },
+    ],
+    {
+      onToken: (t) => { generation += t },
+      onDone: () => {},
+      onError: (err) => { throw err },
+    },
+    signal,
+    { temperature: 0.1, max_tokens: 16384 },
+  )
+
+  const { blocks } = parseFileBlocks(generation)
+  const results = new Map<string, string>()
+  for (const block of blocks) {
+    results.set(block.path, block.content)
+  }
+  return results
+}
+
+/**
+ * Combined prompt: analysis + generation in a single LLM call.
+ * Compact edition — formatting rules compressed, index reduced to slug list,
+ * template boilerplate collapsed. Saves ~40% token cost vs the verbose edition.
  */
 export function buildCombinedPrompt(
   schema: string,
@@ -967,155 +1064,79 @@ export function buildCombinedPrompt(
   folderContext?: string,
 ): string {
   const sourceBaseName = sourceFileName.replace(/\.[^.]+$/, "")
+  const compactIndex = buildCompactIndex(index)
+  const langRule = languageRule(sourceContent)
 
   return [
-    "You are a wiki maintainer. Read the source document, analyze it internally,",
-    "and generate structured wiki files in a single pass.",
-    "Do not output chain-of-thought, hidden reasoning, or explanatory preamble.",
-    "Reason internally and output only the requested FILE/REVIEW blocks.",
+    "You are a wiki maintainer. Read the source, analyze internally, output ONLY FILE/REVIEW blocks.",
+    "No preamble, no chain-of-thought, no explanatory text.",
     "",
-    languageRule(sourceContent),
+    langRule,
     "",
-    "## Internal Analysis (do NOT output — use these questions to guide your thinking)",
+    "## Internal Analysis (do NOT output — guide your thinking only)",
+    "Identify: key entities, concepts, arguments, connections to existing wiki, contradictions.",
     "",
-    "Consider these internally while reading the source:",
-    "- Key entities (people, organizations, products, tools) — name, type, role, whether they exist in the wiki index",
-    "- Key concepts (theories, methods, techniques) — definition, significance, whether they exist in the wiki",
-    "- Main arguments / findings — core claims, evidence strength",
-    "- Connections to existing wiki pages — what does this strengthen, challenge, or extend?",
-    "- Contradictions or tensions with existing knowledge",
-    "- Recommendations — what pages to create or update, what to emphasize",
+    `Source: **${sourceFileName}**. Every generated page MUST include this in \`sources\` field.`,
     "",
-    `## Source File`,
-    `The original source file is: **${sourceFileName}**`,
-    `All wiki pages generated from this source MUST include this filename in their frontmatter \`sources\` field.`,
+    "## Pages to generate",
+    `1. wiki/sources/${sourceBaseName}.md — source summary (MUST use this exact path)`,
+    "2. wiki/entities/*.md — one per key entity",
+    "3. wiki/concepts/*.md — one per key concept",
+    "4. wiki/index.md — updated index (preserve ALL existing entries, add new ones)",
+    "5. wiki/log.md — new entry: ## [YYYY-MM-DD] ingest | Title",
+    "6. wiki/overview.md — updated 2-5 paragraph overview of ALL wiki topics",
     "",
-    "## What to generate",
+    folderContext ? `Folder hint: ${folderContext}` : "",
     "",
-    `1. A source summary page at **wiki/sources/${sourceBaseName}.md** (MUST use this exact path)`,
-    "2. Entity pages in wiki/entities/ for key entities identified",
-    "3. Concept pages in wiki/concepts/ for key concepts identified",
-    "4. An updated wiki/index.md — add new entries to existing categories, preserve all existing entries",
-    "5. A log entry for wiki/log.md (just the new entry to append, format: ## [YYYY-MM-DD] ingest | Title)",
-    "6. An updated wiki/overview.md — a high-level summary of what the entire wiki covers, updated to reflect the newly ingested source. This should be a comprehensive 2-5 paragraph overview of ALL topics in the wiki, not just the new source.",
+    "## Frontmatter (STRICT)",
+    "Every page starts with `---\\nkey: value\\n---` on line 1. No code fences, no `frontmatter:` prefix.",
+    "Fields: type (source|entity|concept|comparison|query|synthesis), title (quote if colon),",
+    "created/updated (YYYY-MM-DD), tags ([bare, strings]), related ([bare-slugs, no [[ ]], no wiki/]),",
+    `sources ([\"${sourceFileName}\"]). Arrays: [a, b] — never [[a]], [[b]]. Wikilinks only in body.`,
     "",
-    folderContext ? `Folder context (hint for categorization): ${folderContext}` : "",
+    "Example page:",
+    "---",
+    "type: entity",
+    "title: Example Entity",
+    "created: 2026-04-29",
+    "updated: 2026-04-29",
+    "tags: [example, demo]",
+    "related: [other-page]",
+    `sources: [\"${sourceFileName}\"]`,
+    "---",
+    "# Example Entity",
+    "Body with [[wikilinks]].",
     "",
-    "## Frontmatter Rules (CRITICAL — parser is strict)",
+    "## Review blocks (optional, after all FILE blocks)",
+    "Types: contradiction|duplicate|missing-page|suggestion.",
+    "OPTIONS: Create Page | Skip (only these two labels).",
+    "For suggestion/missing-page: SEARCH: query1 | query2 | query3 (2-3 keyword-rich queries).",
+    "Only create reviews that genuinely need human input.",
     "",
-    "Every page begins with a YAML frontmatter block. Format rules, in order of importance:",
-    "",
-    "1. The VERY FIRST line of the file MUST be exactly `---` (three hyphens, nothing else).",
-    "   Do NOT wrap the file in a ```yaml ... ``` code fence.",
-    "   Do NOT prefix it with a `frontmatter:` key or any other line.",
-    "2. Each frontmatter line is a `key: value` pair on its own line.",
-    "3. The frontmatter ends with another `---` line on its own.",
-    "4. The next line after the closing `---` is the start of the page body.",
-    "5. Arrays use the standard YAML inline form `[a, b, c]` (no outer brackets around each item).",
-    "   Wikilinks belong in the BODY only — never write `related: [[a]], [[b]]` (invalid YAML);",
-    "   write `related: [a, b]` with bare slugs.",
-    "",
-    "Required fields and types:",
-    "  • type     — one of: source | entity | concept | comparison | query | synthesis",
-    "  • title    — string (quote it if it contains a colon, e.g. `title: \"Foo: Bar\"`)",
-    "  • created  — date in YYYY-MM-DD form (no quotes)",
-    "  • updated  — same as created",
-    "  • tags     — array of bare strings: `tags: [microbiology, ai]`",
-    "  • related  — array of bare wiki page slugs: `related: [foo, bar-baz]`. Do NOT include",
-    "               `wiki/`, `.md`, or `[[…]]` here — slugs only.",
-    `  • sources  — array of source filenames; MUST include "${sourceFileName}".`,
-    "",
-    "Concrete example of a complete, parseable page (everything between the two `---` lines",
-    "is the frontmatter; the heading and prose below are the body):",
-    "",
-    "    ---",
-    "    type: entity",
-    "    title: Example Entity",
-    "    created: 2026-04-29",
-    "    updated: 2026-04-29",
-    "    tags: [example, demo]",
-    "    related: [related-slug-1, related-slug-2]",
-    `    sources: ["${sourceFileName}"]`,
-    "    ---",
-    "",
-    "    # Example Entity",
-    "",
-    "    Body content goes here. Use [[wikilink]] syntax in the body for cross-references.",
-    "",
-    "Other rules:",
-    "- Use [[wikilink]] syntax in the BODY for cross-references between pages",
-    "- Use kebab-case filenames",
-    "- If you find connections to existing pages, add cross-references",
-    "",
-    "## Review block types",
-    "",
-    "After all FILE blocks, optionally emit REVIEW blocks for anything that needs human judgment:",
-    "",
-    "- contradiction: the analysis found conflicts with existing wiki content",
-    "- duplicate: an entity/concept might already exist under a different name in the index",
-    "- missing-page: an important concept is referenced but has no dedicated page",
-    "- suggestion: ideas for further research, related sources to look for, or connections worth exploring",
-    "",
-    "Only create reviews for things that genuinely need human input. Don't create trivial reviews.",
-    "",
-    "## OPTIONS allowed values (only these predefined labels):",
-    "",
-    "- contradiction: OPTIONS: Create Page | Skip",
-    "- duplicate: OPTIONS: Create Page | Skip",
-    "- missing-page: OPTIONS: Create Page | Skip",
-    "- suggestion: OPTIONS: Create Page | Skip",
-    "",
-    "The user also has a 'Deep Research' button (auto-added by the system) that triggers web search.",
-    "Do NOT invent custom option labels. Only use 'Create Page' and 'Skip'.",
-    "",
-    "For suggestion and missing-page reviews, the SEARCH field must contain 2-3 web search queries",
-    "(keyword-rich, specific, suitable for a search engine — NOT titles or sentences). Example:",
-    "  SEARCH: automated technical debt detection AI generated code | software quality metrics LLM code generation | static analysis tools agentic software development",
-    "",
+    compactIndex ? `## Existing wiki pages\n${compactIndex}` : "",
     purpose ? `## Wiki Purpose\n${purpose}` : "",
     schema ? `## Wiki Schema\n${schema}` : "",
-    index ? `## Current Wiki Index (preserve all existing entries, add new ones)\n${index}` : "",
-    overview ? `## Current Overview (update this to reflect the new source)\n${overview}` : "",
+    overview ? `## Current Overview (update this)\n${overview}` : "",
     "",
-    // ── OUTPUT FORMAT MUST BE THE LAST SECTION — models weight recent instructions highest ──
-    "## Output Format (MUST FOLLOW EXACTLY — this is how the parser reads your response)",
+    "## Output Format",
+    "Response = FILE blocks then optional REVIEW blocks. No other text. Start with ---FILE: as first chars.",
     "",
-    "Your ENTIRE response consists of FILE blocks followed by optional REVIEW blocks. Nothing else.",
-    "",
-    "FILE block template:",
-    "```",
-    "---FILE: wiki/path/to/page.md---",
-    "(complete file content with YAML frontmatter)",
+    "---FILE: wiki/path/page.md---",
+    "(full file: frontmatter + body)",
     "---END FILE---",
-    "```",
     "",
-    "REVIEW block template (optional, after all FILE blocks):",
-    "```",
     "---REVIEW: type | Title---",
-    "Description of what needs the user's attention.",
+    "description",
     "OPTIONS: Create Page | Skip",
-    "PAGES: wiki/page1.md, wiki/page2.md",
-    "SEARCH: query 1 | query 2 | query 3",
+    "PAGES: wiki/p1.md, wiki/p2.md",
+    "SEARCH: q1 | q2 | q3",
     "---END REVIEW---",
-    "```",
     "",
-    "## Output Requirements (STRICT — deviations will cause parse failure)",
-    "",
-    "1. The FIRST character of your response MUST be `-` (the opening of `---FILE:`).",
-    "2. DO NOT output any preamble such as \"Here are the files:\", \"Based on the analysis...\", or any introductory prose.",
-    "3. DO NOT output markdown tables, bullet lists, or headings outside of FILE/REVIEW blocks.",
-    "4. DO NOT output any trailing commentary after the last `---END FILE---` or `---END REVIEW---`.",
-    "5. Between blocks, use only blank lines — no prose.",
-    "6. EVERY FILE block's content (titles, body, descriptions) MUST be in the mandatory output language specified below. No exceptions — not even for page names or section headings.",
-    "",
-    "If you start with anything other than `---FILE:`, the entire response will be discarded.",
+    "First character MUST be `-`. No preamble, no trailing text, no markdown outside blocks.",
     "",
     // Repeat the language directive at the very end so it wins the "most
-    // recent instruction" tie-breaker. Small-to-medium models otherwise
-    // drift back to their training-data language for individual pages.
-    "---",
-    "",
-    languageRule(sourceContent),
+    // recent instruction" tie-breaker.
+    langRule,
   ].filter(Boolean).join("\n")
 }
 
@@ -1326,84 +1347,6 @@ async function tryReadFile(path: string): Promise<string> {
     return await readFile(path)
   } catch {
     return ""
-  }
-}
-
-/**
- * Build a MergeFn for a given LLM config. The returned function asks
- * the model to merge two versions of the same wiki page into one.
- * Page-merge.ts handles all the sanity-checking and fallback paths;
- * this is just the "stream the LLM" wrapper.
- */
-function buildPageMerger(llmConfig: LlmConfig): MergeFn {
-  return async (existingContent, incomingContent, sourceFileName, signal) => {
-    const systemPrompt = [
-      "You are merging two versions of the same wiki page into one coherent document.",
-      "Both versions describe the same entity / concept; one is already on disk,",
-      "the other was just generated from a different source document.",
-      "",
-      "Output ONE merged version that:",
-      "- Preserves every factual claim from both versions (do not drop content)",
-      "- Eliminates redundancy when both versions state the same fact",
-      "- Reorganizes sections so the structure is logical for the merged topic,",
-      "  not just a concatenation of the two inputs",
-      "- Uses consistent markdown structure (headings, tables, lists, callouts)",
-      "- Keeps `[[wikilink]]` references intact",
-      "",
-      "Output requirements:",
-      "- The FIRST character of your response MUST be `-` (the opening of `---`)",
-      "- Output the COMPLETE file: YAML frontmatter + body",
-      "- No preamble (no \"Here is the merged version:\"), no analysis prose",
-      "- The caller will overwrite `sources`/`tags`/`related`/`updated` with",
-      "  deterministic values — your job is the body and any other fields",
-    ].join("\n")
-
-    const userMessage = [
-      `## Existing version on disk`,
-      "",
-      existingContent,
-      "",
-      "---",
-      "",
-      `## Newly generated version (from ${sourceFileName})`,
-      "",
-      incomingContent,
-      "",
-      "---",
-      "",
-      "Now output the merged file. Start with `---` on the first line.",
-    ].join("\n")
-
-    let result = ""
-    let streamError: Error | null = null
-    await new Promise<void>((resolve) => {
-      streamChat(
-        llmConfig,
-        [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userMessage },
-        ],
-        {
-          onToken: (token) => {
-            result += token
-          },
-          onDone: () => resolve(),
-          onError: (err) => {
-            streamError = err
-            resolve()
-          },
-        },
-        signal,
-        { temperature: 0.1 },
-      ).catch((err) => {
-        // Defensive: streamChat returns a Promise<void>; if it rejects
-        // (instead of going through onError), surface that too.
-        streamError = err instanceof Error ? err : new Error(String(err))
-        resolve()
-      })
-    })
-    if (streamError) throw streamError
-    return result
   }
 }
 

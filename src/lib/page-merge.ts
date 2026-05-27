@@ -180,6 +180,63 @@ export async function mergePageContent(
   return final
 }
 
+/**
+ * Pre-process a merge candidate without calling the LLM.
+ * Returns the array-merged content and whether LLM merging is needed
+ * (bodies differ after array-field union).
+ */
+export function precheckMerge(
+  newContent: string,
+  existingContent: string | null,
+): { arrayMerged: string; needsLlmMerge: boolean } {
+  if (!existingContent) return { arrayMerged: newContent, needsLlmMerge: false }
+  if (newContent === existingContent) return { arrayMerged: existingContent, needsLlmMerge: false }
+  const arrayMerged = mergeArrayFieldsIntoContent(newContent, existingContent, ["sources", "tags", "related"])
+  const oldBody = parseFrontmatter(existingContent).body.trim()
+  const newBody = parseFrontmatter(arrayMerged).body.trim()
+  return { arrayMerged, needsLlmMerge: oldBody !== newBody }
+}
+
+/**
+ * Post-process an LLM-merged page: validate frontmatter + body length,
+ * lock type/title/created to existing values, re-apply array-field union,
+ * stamp updated to today. Throws on validation failure so callers can
+ * fall back to array-merged content.
+ */
+export function finalizeMerge(
+  llmOutput: string,
+  existingContent: string,
+  arrayMergedContent: string,
+  opts: { pagePath: string; today?: () => string },
+): string {
+  const oldParsed = parseFrontmatter(existingContent)
+  const llmParsed = parseFrontmatter(llmOutput)
+  if (llmParsed.frontmatter === null) {
+    throw new Error(`LLM merge output for ${opts.pagePath} has no frontmatter`)
+  }
+  const arrayParsed = parseFrontmatter(arrayMergedContent)
+  const oldBodyLen = oldParsed.body.length
+  const newBodyLen = arrayParsed.body.length
+  const llmBodyLen = llmParsed.body.length
+  const minThreshold = Math.max(oldBodyLen, newBodyLen) * BODY_SHRINK_THRESHOLD
+  if (llmBodyLen < minThreshold) {
+    throw new Error(
+      `LLM merge body too short for ${opts.pagePath}: ${llmBodyLen} < ${minThreshold.toFixed(0)}`,
+    )
+  }
+  let final = llmOutput
+  for (const field of LOCKED_FIELDS) {
+    const existingValue = oldParsed.frontmatter?.[field]
+    if (typeof existingValue === "string" && existingValue !== "") {
+      final = setFrontmatterScalar(final, field, existingValue)
+    }
+  }
+  final = mergeArrayFieldsIntoContent(final, arrayMergedContent, ["sources", "tags", "related"])
+  const todayFn = opts.today ?? (() => new Date().toISOString().slice(0, 10))
+  final = setFrontmatterScalar(final, "updated", todayFn())
+  return final
+}
+
 async function tryBackup(
   opts: MergePageOptions,
   existingContent: string,
